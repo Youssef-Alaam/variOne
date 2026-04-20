@@ -13,8 +13,9 @@
 U8G2_SH1106_128X64_NONAME_F_HW_I2C display(U8G2_R0, U8X8_PIN_NONE);
 
 // === PIN DEFINITIONS ===
-#define PIN_CC_CS 27
-#define PIN_SD_CS  5
+#define PIN_CC_CS   27
+#define PIN_SD_CS    5
+#define PIN_CC_GDO0  4   // CC1101 pin 3 (GDO0) -> ESP32 GPIO 4, for pulse capture
 
 // === BUTTONS ===
 #define BTN_LEFT  14
@@ -1406,6 +1407,130 @@ static void cc1101Sniff() {
 }
 
 // ============================================================
+// CC1101 PULSE CAPTURE — serial 'D', dumps .sub (URH-compatible)
+// ============================================================
+
+// Edge buffer, written from ISR. Size fits ~1-2 typical key-fob frames.
+#define CAP_MAX 1024
+static volatile uint32_t capTs[CAP_MAX];
+static volatile uint8_t  capLv[CAP_MAX];
+static volatile uint16_t capIdx = 0;
+
+static void IRAM_ATTR captureIsr() {
+  if (capIdx < CAP_MAX) {
+    capTs[capIdx] = micros();
+    capLv[capIdx] = (uint8_t)digitalRead(PIN_CC_GDO0);
+    capIdx++;
+  }
+}
+
+// Dumps durations in signed microseconds (Flipper .sub convention):
+//   positive  = carrier ON  (GDO0 HIGH)
+//   negative  = carrier OFF (GDO0 LOW)
+// Writes to Stream so we can reuse for Serial and SD File.
+static void capDumpRaw(Stream& out, uint16_t nEdges) {
+  out.println(F("Filetype: Flipper SubGhz RAW File"));
+  out.println(F("Version: 1"));
+  out.println(F("Frequency: 433920000"));
+  out.println(F("Preset: FuriHalSubGhzPresetOok650Async"));
+  out.println(F("Protocol: RAW"));
+  out.print  (F("RAW_Data: "));
+  int perLine = 0;
+  for (uint16_t i = 1; i < nEdges; i++) {
+    int32_t dt = (int32_t)(capTs[i] - capTs[i - 1]);
+    // capLv[i] is the level AFTER this edge; the preceding interval was !capLv[i].
+    int32_t sd = (capLv[i] == LOW) ? dt : -dt;
+    out.print(sd); out.print(' ');
+    if (++perLine >= 512) { out.println(); out.print(F("RAW_Data: ")); perLine = 0; }
+  }
+  out.println();
+}
+
+static void cc1101Capture() {
+  if (!cc1101Detected) {
+    Serial.println(F("[CAP] CC1101 not detected. Run 'c' first."));
+    return;
+  }
+
+  pinMode(PIN_CC_GDO0, INPUT);
+
+  // OOK RX, GDO0 = async serial data (mirrors modulation at pin).
+  cc1101ConfigOOK433();
+  ccWrite(0x02, 0x0D);   // IOCFG0 = serial data output
+  ccStrobe(0x36); delay(5);   // SIDLE
+  ccStrobe(0x33); delay(5);   // SCAL
+  ccStrobe(0x34); delay(10);  // SRX
+
+  Serial.println(F("=== Capture: press the remote once within 15s ==="));
+  Serial.println(F("    Hold fob ~30 cm from module. Any serial key quits."));
+
+  // Arm: wait for RSSI above threshold = a real burst, not noise.
+  const int THRESH_DBM = -75;
+  uint32_t tArm = millis();
+  bool triggered = false;
+  while (millis() - tArm < 15000) {
+    int dbm = ccRssiDbm(ccReadStatus(0x34));
+    if (dbm > THRESH_DBM) { triggered = true; break; }
+    if (Serial.available()) { Serial.read(); break; }
+    delay(1);
+  }
+  if (!triggered) {
+    Serial.println(F("[CAP] Timeout, no signal."));
+    ccStrobe(0x36); ccStrobe(0x39);
+    return;
+  }
+
+  // Arm ISR. 500 ms gives us even the slowest ~2 kBaud KeeLoq frames twice over.
+  capIdx = 0;
+  attachInterrupt(digitalPinToInterrupt(PIN_CC_GDO0), captureIsr, CHANGE);
+  uint32_t tCap = millis();
+  while (millis() - tCap < 500 && capIdx < CAP_MAX) delay(1);
+  detachInterrupt(digitalPinToInterrupt(PIN_CC_GDO0));
+
+  uint16_t n = capIdx;
+  Serial.printf("[CAP] %u edges in %lu ms\n", n, millis() - tCap);
+
+  if (n < 4) {
+    Serial.println(F("[CAP] Too few edges, try again closer."));
+    ccStrobe(0x36); ccStrobe(0x39);
+    return;
+  }
+
+  // 1) Dump to serial so you can copy it right now.
+  Serial.println(F("---- BEGIN .sub ----"));
+  capDumpRaw(Serial, n);
+  Serial.println(F("---- END .sub ----"));
+
+  // 2) Save to SD with auto-incrementing filename.
+  char fn[24] = {0};
+  bool saved = false;
+  if (sdAvailable) {
+    for (int i = 0; i < 1000; i++) {
+      snprintf(fn, sizeof(fn), "/cap_%03d.sub", i);
+      if (!SD.exists(fn)) break;
+    }
+    File f = SD.open(fn, FILE_WRITE);
+    if (f) {
+      capDumpRaw(f, n);
+      f.close();
+      saved = true;
+      Serial.printf("[CAP] Saved to SD: %s\n", fn);
+    } else {
+      Serial.println(F("[CAP] SD open failed"));
+    }
+  } else {
+    Serial.println(F("[CAP] No SD card - serial dump only"));
+  }
+
+  ccStrobe(0x36); ccStrobe(0x39);  // IDLE + SPWD
+
+  char l2[22];
+  if (saved) snprintf(l2, sizeof(l2), "%s", fn + 1);           // skip leading '/'
+  else       snprintf(l2, sizeof(l2), "%u edges (ser)", n);
+  triggerReaction(MOOD_SUCCESS, "Captured!", l2);
+}
+
+// ============================================================
 // SETUP + LOOP
 // ============================================================
 
@@ -1562,6 +1687,7 @@ void loop() {
     if      (c == 'r') sdPrintAllCreds();
     else if (c == 'c') cc1101Probe();
     else if (c == 'S') cc1101Sniff();   // capital S: avoid menu 's' = down
+    else if (c == 'D') cc1101Capture(); // capital D: RF pulse capture -> .sub
     else               input = c;
   }
   if (!input) input = readButtons();

@@ -1415,6 +1415,7 @@ static void cc1101Sniff() {
 static volatile uint32_t capTs[CAP_MAX];
 static volatile uint8_t  capLv[CAP_MAX];
 static volatile uint16_t capIdx = 0;
+static char              lastCapPath[24] = {0};  // most-recent /cap_NNN.sub
 
 static void IRAM_ATTR captureIsr() {
   if (capIdx < CAP_MAX) {
@@ -1527,7 +1528,85 @@ static void cc1101Capture() {
   char l2[22];
   if (saved) snprintf(l2, sizeof(l2), "%s", fn + 1);           // skip leading '/'
   else       snprintf(l2, sizeof(l2), "%u edges (ser)", n);
+  if (saved) strncpy(lastCapPath, fn, sizeof(lastCapPath) - 1);
   triggerReaction(MOOD_SUCCESS, "Captured!", l2);
+}
+
+// ============================================================
+// CC1101 REPLAY — send back a .sub file (serial 'T')
+// ============================================================
+
+// PATABLE values. For OOK the chip uses PATABLE[0]=carrier_off, PATABLE[1]=
+// carrier_on. 0xC0 is ~+10 dBm at 433 MHz on CC1101; safe legal level on ISM.
+static void cc1101ConfigOOK433_TX() {
+  cc1101ConfigOOK433();
+  SPI.beginTransaction(CC_SPI);
+  digitalWrite(CC_CSN, LOW);
+  SPI.transfer(0x7E);            // PATABLE burst write
+  SPI.transfer(0x00);            // index 0: carrier OFF
+  SPI.transfer(0xC0);            // index 1: carrier ON (~+10 dBm)
+  digitalWrite(CC_CSN, HIGH);
+  SPI.endTransaction();
+}
+
+static bool cc1101Replay(const char* path) {
+  if (!cc1101Detected) { Serial.println(F("[TX] CC1101 not detected")); return false; }
+  if (!sdAvailable || !SD.exists(path)) {
+    Serial.printf("[TX] %s not found\n", path);
+    return false;
+  }
+
+  // Parse RAW_Data durations from the .sub file into a local buffer.
+  static int32_t pulses[CAP_MAX];
+  int n = 0;
+  File f = SD.open(path, FILE_READ);
+  if (!f) { Serial.println(F("[TX] open failed")); return false; }
+  while (f.available() && n < CAP_MAX) {
+    String line = f.readStringUntil('\n');
+    int hdr = line.indexOf("RAW_Data:");
+    if (hdr < 0) continue;
+    line.remove(0, hdr + 9);
+    int i = 0;
+    while (i < (int)line.length() && n < CAP_MAX) {
+      while (i < (int)line.length() && line[i] == ' ') i++;
+      int j = i;
+      while (j < (int)line.length() && line[j] != ' ') j++;
+      if (j > i) pulses[n++] = line.substring(i, j).toInt();
+      i = j + 1;
+    }
+  }
+  f.close();
+
+  Serial.printf("[TX] %d pulses from %s\n", n, path);
+  if (n < 4) { Serial.println(F("[TX] too few pulses")); return false; }
+
+  // Configure for TX, drive GDO0 from ESP32.
+  cc1101ConfigOOK433_TX();
+  pinMode(PIN_CC_GDO0, OUTPUT);
+  digitalWrite(PIN_CC_GDO0, LOW);
+
+  ccStrobe(0x36); delay(2);       // SIDLE
+  ccStrobe(0x35);                 // STX
+  delayMicroseconds(500);         // PA ramp + XOSC settle
+
+  // Bit-bang the captured pulse train. delayMicroseconds() caps at ~16 ms.
+  for (int i = 0; i < n; i++) {
+    int32_t us = pulses[i];
+    digitalWrite(PIN_CC_GDO0, us > 0 ? HIGH : LOW);
+    if (us < 0) us = -us;
+    while (us > 10000) { delayMicroseconds(10000); us -= 10000; }
+    delayMicroseconds((unsigned int)us);
+  }
+  digitalWrite(PIN_CC_GDO0, LOW);
+
+  ccStrobe(0x36);                 // SIDLE
+  ccStrobe(0x39);                 // SPWD
+  Serial.println(F("[TX] done (chip -> SPWD)"));
+
+  char l2[22];
+  snprintf(l2, sizeof(l2), "%s", path + 1);
+  triggerReaction(MOOD_SUCCESS, "Replayed!", l2);
+  return true;
 }
 
 // ============================================================
@@ -1688,6 +1767,10 @@ void loop() {
     else if (c == 'c') cc1101Probe();
     else if (c == 'S') cc1101Sniff();   // capital S: avoid menu 's' = down
     else if (c == 'D') cc1101Capture(); // capital D: RF pulse capture -> .sub
+    else if (c == 'T') {                // capital T: replay last .sub
+      if (lastCapPath[0]) cc1101Replay(lastCapPath);
+      else Serial.println(F("[TX] No capture yet. Run 'D' first."));
+    }
     else               input = c;
   }
   if (!input) input = readButtons();

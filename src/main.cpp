@@ -1169,37 +1169,57 @@ void handleInput(char input) {
 }
 
 // ============================================================
-// CC1101 PROBE — invoked by serial 'c', never runs at boot
+// CC1101 PROBE — silent at boot, verbose via serial 'c'
 // ============================================================
 
-static void cc1101Probe() {
+static bool cc1101Detected = false;  // last probe result
+static bool cc1101Probed   = false;  // probe has been attempted at least once
+
+// Returns true if a healthy CC1101 was found.
+//   verbose=true  -> serial diagnostics + OLED reaction (manual 'c')
+//   verbose=false -> silent (boot probe)
+static bool cc1101ProbeImpl(bool verbose) {
   const uint8_t CSN = 27, MISO_PIN = 19;
   SPISettings cfg(1000000, MSBFIRST, SPI_MODE0);
 
-  Serial.println(F("=== CC1101 probe ==="));
+  if (verbose) Serial.println(F("=== CC1101 probe ==="));
+
+  // Pulldown so a disconnected/floating MISO reads LOW reliably.
+  // (Plain INPUT held stale HIGH from prior SPI activity even with wires removed.)
+  pinMode(MISO_PIN, INPUT_PULLDOWN);
   digitalWrite(CSN, HIGH);
   delay(2);
 
-  // --- Layer 1: is MISO being pulled up by the chip at rest? ---
-  pinMode(MISO_PIN, INPUT);
-  delay(1);
+  // Layer 1: MISO at rest with CSN HIGH. Chip's SO is Hi-Z here, so the
+  // pulldown should win -> LOW. HIGH means something external is driving MISO
+  // (wrong wire, shared bus contention, external pullup).
   int misoIdle = digitalRead(MISO_PIN);
-  Serial.printf("MISO idle = %s  (HIGH expected if chip is powered)\n",
-                misoIdle ? "HIGH" : "LOW");
+  bool idleOk  = (misoIdle == LOW);
+  if (verbose) Serial.printf("1) MISO idle (CSN=H, pulldn) = %s  -> %s\n",
+                              misoIdle ? "HIGH" : "LOW",
+                              idleOk ? "ok"   : "EXTERNAL DRIVE on MISO");
 
-  // SRES reset sequence (CC1101 datasheet §19.1.2)
-  digitalWrite(CSN, HIGH); delayMicroseconds(5);
-  digitalWrite(CSN, LOW);  delayMicroseconds(10);
-  digitalWrite(CSN, HIGH); delayMicroseconds(45);
-  SPI.beginTransaction(cfg);
+  // Layer 2: assert CSN LOW. A present+powered CC1101 drives SO HIGH
+  // ("not ready") immediately. Pulldown can't win against the chip.
   digitalWrite(CSN, LOW);
+  delayMicroseconds(40);
+  int  misoSel    = digitalRead(MISO_PIN);
+  bool chipDrives = (misoSel == HIGH);
+  if (verbose) Serial.printf("2) MISO with CSN=L (pre-SRES) = %s  -> %s\n",
+                              misoSel ? "HIGH" : "LOW",
+                              chipDrives ? "chip is driving" : "NO CHIP / unpowered");
+
+  // SRES, then wait for SO to drop LOW (= chip ready).
+  SPI.beginTransaction(cfg);
+  SPI.transfer(0x30);
   uint32_t t0 = millis();
   while (digitalRead(MISO_PIN) == HIGH && millis() - t0 < 50) delayMicroseconds(10);
-  SPI.transfer(0x30);
-  t0 = millis();
-  while (digitalRead(MISO_PIN) == HIGH && millis() - t0 < 50) delayMicroseconds(10);
+  bool resetOk = (digitalRead(MISO_PIN) == LOW);
   digitalWrite(CSN, HIGH);
   SPI.endTransaction();
+  if (verbose) Serial.printf("3) MISO LOW after SRES        = %s  -> %s\n",
+                              resetOk ? "yes" : "TIMEOUT",
+                              resetOk  ? "chip ready" : "no XTAL / bad VDD?");
   delay(10);
 
   auto rdStatus = [&](uint8_t a) -> uint8_t {
@@ -1229,33 +1249,54 @@ static void cc1101Probe() {
     return v;
   };
 
-  // --- Layer 2: write/readback on IOCFG2 (address 0x00) ---
+  // Layer 4: register write/readback on IOCFG2 (0x00).
   wrCfg(0x00, 0x29);
   uint8_t echo = rdCfg(0x00);
   bool rwOk = (echo == 0x29);
-  Serial.printf("IOCFG2 write=0x29  read=0x%02X  -> %s\n",
-                echo, rwOk ? "BUS OK" : "BUS BAD");
+  if (verbose) Serial.printf("4) IOCFG2 wr=0x29 rd=0x%02X    -> %s\n",
+                              echo, rwOk ? "BUS OK" : "BUS BAD");
 
-  // --- Layer 3: PARTNUM + VERSION ---
+  // Layer 5: PARTNUM + VERSION.
   uint8_t partnum = rdStatus(0x30);
   uint8_t version = rdStatus(0x31);
   bool idOk = (partnum == 0x00) && (version == 0x04 || version == 0x14);
-  Serial.printf("PARTNUM=0x%02X  VERSION=0x%02X  -> %s\n",
-                partnum, version, idOk ? "ID OK" : "ID BAD");
+  if (verbose) Serial.printf("5) PARTNUM=0x%02X VERSION=0x%02X -> %s\n",
+                              partnum, version, idOk ? "ID OK" : "ID BAD");
 
-  // --- Verdict ---
-  const char* verdict;
-  if (rwOk && idOk)                  verdict = "DETECTED + HEALTHY";
-  else if (rwOk && !idOk)            verdict = "DETECTED, weird ID";
-  else if (!misoIdle)                verdict = "MISO stuck LOW (power/wire)";
-  else                               verdict = "NO CHIP (MOSI/MISO/CSN?)";
-  Serial.printf("-> %s\n", verdict);
+  bool healthy = idleOk && chipDrives && resetOk && rwOk && idOk;
 
-  char line2[22];
-  snprintf(line2, sizeof(line2), "V=%02X rw=%s", version, rwOk ? "ok" : "no");
-  triggerReaction((rwOk && idOk) ? MOOD_SUCCESS : MOOD_FAIL,
-                  (rwOk && idOk) ? "CC1101 OK" : "CC1101 err", line2);
+  // Cleanup: drop chip into power-down so it (and the LDO feeding it) stay cold.
+  // Without this the CC1101 sits in IDLE drawing ~1.7 mA forever after a probe.
+  SPI.beginTransaction(cfg);
+  digitalWrite(CSN, LOW);
+  uint32_t tw = millis();
+  while (digitalRead(MISO_PIN) == HIGH && millis() - tw < 50) delayMicroseconds(10);
+  SPI.transfer(0x39);  // SPWD
+  digitalWrite(CSN, HIGH);
+  SPI.endTransaction();
+
+  cc1101Detected = healthy;
+  cc1101Probed   = true;
+
+  if (verbose) {
+    const char* verdict;
+    if      (healthy)             verdict = "DETECTED + HEALTHY";
+    else if (rwOk && !idOk)       verdict = "responding, weird ID";
+    else if (chipDrives && !rwOk) verdict = "chip alive, SPI bad (MOSI/SCK?)";
+    else if (!chipDrives)         verdict = "NO CHIP (or unpowered)";
+    else if (!idleOk)             verdict = "MISO shorted/driven external";
+    else                          verdict = "FAIL";
+    Serial.printf("-> %s  (chip is now in SPWD, safe to unplug)\n", verdict);
+
+    char line2[22];
+    snprintf(line2, sizeof(line2), "V=%02X rw=%s", version, rwOk ? "ok" : "no");
+    triggerReaction(healthy ? MOOD_SUCCESS : MOOD_FAIL,
+                    healthy ? "CC1101 OK" : "CC1101 err", line2);
+  }
+  return healthy;
 }
+
+static void cc1101Probe() { cc1101ProbeImpl(true); }
 
 // ============================================================
 // SETUP + LOOP
@@ -1267,7 +1308,9 @@ void setup() {
   esp_log_level_set("wifi", ESP_LOG_NONE);
   pinMode(PIN_CC_CS, OUTPUT);
   digitalWrite(PIN_CC_CS, HIGH);
-  initSD();
+  initSD();                // also brings up SPI bus
+  cc1101ProbeImpl(false);  // silent: sets cc1101Detected, leaves chip in SPWD
+  Serial.printf("[CC1101] boot probe: %s\n", cc1101Detected ? "detected" : "absent");
   initButtons();
   display.begin();
   drawBootAnimation();   // mascot walks in + waves
@@ -1393,7 +1436,11 @@ void loop() {
       case STATE_DEAUTH_CLIENT_SCAN:   drawClientScan(); break;
       case STATE_DEAUTH_CLIENT_SELECT: drawClientSelect(); break;
       case STATE_ET_TARGET:            drawEvilTwinTarget(); break;
-      case STATE_SUBGHZ:  drawPlaceholder("Sub-GHz",   "Wire CC1101 first"); break;
+      case STATE_SUBGHZ:
+        drawPlaceholder("Sub-GHz",
+          cc1101Detected ? "CC1101 OK - wip"
+                         : "No CC1101 (serial:c)");
+        break;
       case STATE_NFC:     drawPlaceholder("NFC Reader", "Wire PN532 first"); break;
       case STATE_IR:      drawPlaceholder("IR Remote",  "Coming soon..."); break;
       case STATE_ABOUT:   drawAbout(); break;

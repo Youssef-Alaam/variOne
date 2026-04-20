@@ -1175,25 +1175,65 @@ void handleInput(char input) {
 static bool cc1101Detected = false;  // last probe result
 static bool cc1101Probed   = false;  // probe has been attempted at least once
 
+// Shared low-level SPI helpers for CC1101. CSN/MISO match wiring in PIN_CC_CS
+// + the default ESP32 VSPI MISO (GPIO19).
+static const uint8_t     CC_CSN  = 27;
+static const uint8_t     CC_MISO = 19;
+static const SPISettings CC_SPI(1000000, MSBFIRST, SPI_MODE0);
+
+static uint8_t ccStrobe(uint8_t cmd) {
+  SPI.beginTransaction(CC_SPI);
+  digitalWrite(CC_CSN, LOW);
+  uint32_t t = millis();
+  while (digitalRead(CC_MISO) == HIGH && millis() - t < 50) delayMicroseconds(10);
+  uint8_t s = SPI.transfer(cmd);
+  digitalWrite(CC_CSN, HIGH);
+  SPI.endTransaction();
+  return s;
+}
+static void ccWrite(uint8_t a, uint8_t v) {
+  SPI.beginTransaction(CC_SPI);
+  digitalWrite(CC_CSN, LOW);
+  SPI.transfer(a & 0x3F);
+  SPI.transfer(v);
+  digitalWrite(CC_CSN, HIGH);
+  SPI.endTransaction();
+}
+static uint8_t ccReadCfg(uint8_t a) {
+  SPI.beginTransaction(CC_SPI);
+  digitalWrite(CC_CSN, LOW);
+  SPI.transfer((a & 0x3F) | 0x80);
+  uint8_t v = SPI.transfer(0);
+  digitalWrite(CC_CSN, HIGH);
+  SPI.endTransaction();
+  return v;
+}
+static uint8_t ccReadStatus(uint8_t a) {
+  SPI.beginTransaction(CC_SPI);
+  digitalWrite(CC_CSN, LOW);
+  SPI.transfer(a | 0xC0);
+  uint8_t v = SPI.transfer(0);
+  digitalWrite(CC_CSN, HIGH);
+  SPI.endTransaction();
+  return v;
+}
+
 // Returns true if a healthy CC1101 was found.
 //   verbose=true  -> serial diagnostics + OLED reaction (manual 'c')
 //   verbose=false -> silent (boot probe)
 static bool cc1101ProbeImpl(bool verbose) {
-  const uint8_t CSN = 27, MISO_PIN = 19;
-  SPISettings cfg(1000000, MSBFIRST, SPI_MODE0);
-
   if (verbose) Serial.println(F("=== CC1101 probe ==="));
 
   // Pulldown so a disconnected/floating MISO reads LOW reliably.
   // (Plain INPUT held stale HIGH from prior SPI activity even with wires removed.)
-  pinMode(MISO_PIN, INPUT_PULLDOWN);
-  digitalWrite(CSN, HIGH);
+  pinMode(CC_MISO, INPUT_PULLDOWN);
+  digitalWrite(CC_CSN, HIGH);
   delay(2);
 
   // Layer 1: MISO at rest with CSN HIGH. Chip's SO is Hi-Z here, so the
   // pulldown should win -> LOW. HIGH means something external is driving MISO
   // (wrong wire, shared bus contention, external pullup).
-  int misoIdle = digitalRead(MISO_PIN);
+  int misoIdle = digitalRead(CC_MISO);
   bool idleOk  = (misoIdle == LOW);
   if (verbose) Serial.printf("1) MISO idle (CSN=H, pulldn) = %s  -> %s\n",
                               misoIdle ? "HIGH" : "LOW",
@@ -1201,64 +1241,37 @@ static bool cc1101ProbeImpl(bool verbose) {
 
   // Layer 2: assert CSN LOW. A present+powered CC1101 drives SO HIGH
   // ("not ready") immediately. Pulldown can't win against the chip.
-  digitalWrite(CSN, LOW);
+  digitalWrite(CC_CSN, LOW);
   delayMicroseconds(40);
-  int  misoSel    = digitalRead(MISO_PIN);
+  int  misoSel    = digitalRead(CC_MISO);
   bool chipDrives = (misoSel == HIGH);
   if (verbose) Serial.printf("2) MISO with CSN=L (pre-SRES) = %s  -> %s\n",
                               misoSel ? "HIGH" : "LOW",
                               chipDrives ? "chip is driving" : "NO CHIP / unpowered");
 
   // SRES, then wait for SO to drop LOW (= chip ready).
-  SPI.beginTransaction(cfg);
+  SPI.beginTransaction(CC_SPI);
   SPI.transfer(0x30);
   uint32_t t0 = millis();
-  while (digitalRead(MISO_PIN) == HIGH && millis() - t0 < 50) delayMicroseconds(10);
-  bool resetOk = (digitalRead(MISO_PIN) == LOW);
-  digitalWrite(CSN, HIGH);
+  while (digitalRead(CC_MISO) == HIGH && millis() - t0 < 50) delayMicroseconds(10);
+  bool resetOk = (digitalRead(CC_MISO) == LOW);
+  digitalWrite(CC_CSN, HIGH);
   SPI.endTransaction();
   if (verbose) Serial.printf("3) MISO LOW after SRES        = %s  -> %s\n",
                               resetOk ? "yes" : "TIMEOUT",
                               resetOk  ? "chip ready" : "no XTAL / bad VDD?");
   delay(10);
 
-  auto rdStatus = [&](uint8_t a) -> uint8_t {
-    SPI.beginTransaction(cfg);
-    digitalWrite(CSN, LOW);
-    SPI.transfer(a | 0xC0);
-    uint8_t v = SPI.transfer(0);
-    digitalWrite(CSN, HIGH);
-    SPI.endTransaction();
-    return v;
-  };
-  auto wrCfg = [&](uint8_t a, uint8_t v) {
-    SPI.beginTransaction(cfg);
-    digitalWrite(CSN, LOW);
-    SPI.transfer(a & 0x3F);
-    SPI.transfer(v);
-    digitalWrite(CSN, HIGH);
-    SPI.endTransaction();
-  };
-  auto rdCfg = [&](uint8_t a) -> uint8_t {
-    SPI.beginTransaction(cfg);
-    digitalWrite(CSN, LOW);
-    SPI.transfer((a & 0x3F) | 0x80);
-    uint8_t v = SPI.transfer(0);
-    digitalWrite(CSN, HIGH);
-    SPI.endTransaction();
-    return v;
-  };
-
   // Layer 4: register write/readback on IOCFG2 (0x00).
-  wrCfg(0x00, 0x29);
-  uint8_t echo = rdCfg(0x00);
+  ccWrite(0x00, 0x29);
+  uint8_t echo = ccReadCfg(0x00);
   bool rwOk = (echo == 0x29);
   if (verbose) Serial.printf("4) IOCFG2 wr=0x29 rd=0x%02X    -> %s\n",
                               echo, rwOk ? "BUS OK" : "BUS BAD");
 
   // Layer 5: PARTNUM + VERSION.
-  uint8_t partnum = rdStatus(0x30);
-  uint8_t version = rdStatus(0x31);
+  uint8_t partnum = ccReadStatus(0x30);
+  uint8_t version = ccReadStatus(0x31);
   bool idOk = (partnum == 0x00) && (version == 0x04 || version == 0x14);
   if (verbose) Serial.printf("5) PARTNUM=0x%02X VERSION=0x%02X -> %s\n",
                               partnum, version, idOk ? "ID OK" : "ID BAD");
@@ -1267,13 +1280,7 @@ static bool cc1101ProbeImpl(bool verbose) {
 
   // Cleanup: drop chip into power-down so it (and the LDO feeding it) stay cold.
   // Without this the CC1101 sits in IDLE drawing ~1.7 mA forever after a probe.
-  SPI.beginTransaction(cfg);
-  digitalWrite(CSN, LOW);
-  uint32_t tw = millis();
-  while (digitalRead(MISO_PIN) == HIGH && millis() - tw < 50) delayMicroseconds(10);
-  SPI.transfer(0x39);  // SPWD
-  digitalWrite(CSN, HIGH);
-  SPI.endTransaction();
+  ccStrobe(0x39);  // SPWD
 
   cc1101Detected = healthy;
   cc1101Probed   = true;
@@ -1297,6 +1304,106 @@ static bool cc1101ProbeImpl(bool verbose) {
 }
 
 static void cc1101Probe() { cc1101ProbeImpl(true); }
+
+// ============================================================
+// CC1101 RX SNIFFER — 433.92 MHz OOK RSSI monitor, serial 's'
+// ============================================================
+
+// 433.92 MHz OOK RX config. Derived from TI SmartRF Studio defaults for
+// 433.92 MHz / ASK-OOK / 1.2 kBaud / 58 kHz RX bandwidth. Good match for
+// typical car/garage/gate remotes.
+static void cc1101ConfigOOK433() {
+  ccStrobe(0x30); delay(10);     // SRES
+  ccWrite(0x00, 0x2E);           // IOCFG2  - high impedance (unused)
+  ccWrite(0x02, 0x2E);           // IOCFG0  - high impedance (unused)
+  ccWrite(0x03, 0x47);           // FIFOTHR
+  ccWrite(0x08, 0x32);           // PKTCTRL0 - async serial, no CRC, inf pkt
+  ccWrite(0x0B, 0x06);           // FSCTRL1  - IF = 152 kHz
+  ccWrite(0x0D, 0x10);           // FREQ2
+  ccWrite(0x0E, 0xB0);           // FREQ1
+  ccWrite(0x0F, 0x71);           // FREQ0   -> 433.920 MHz
+  ccWrite(0x10, 0xF6);           // MDMCFG4 - chan bw 58 kHz
+  ccWrite(0x11, 0x83);           // MDMCFG3 - data rate ~1.2 kBaud
+  ccWrite(0x12, 0x30);           // MDMCFG2 - ASK/OOK, no preamble/sync
+  ccWrite(0x13, 0x22);           // MDMCFG1
+  ccWrite(0x14, 0xF8);           // MDMCFG0
+  ccWrite(0x15, 0x15);           // DEVIATN
+  ccWrite(0x18, 0x18);           // MCSM0   - auto-cal on IDLE->RX
+  ccWrite(0x19, 0x16);           // FOCCFG
+  ccWrite(0x1B, 0x43);           // AGCCTRL2
+  ccWrite(0x1C, 0x40);           // AGCCTRL1
+  ccWrite(0x1D, 0x91);           // AGCCTRL0
+  ccWrite(0x22, 0x56);           // FREND1
+  ccWrite(0x23, 0x11);           // FREND0  - ASK/OOK PA settings
+  ccWrite(0x24, 0xE9);           // FSCAL3
+  ccWrite(0x25, 0x2A);           // FSCAL2
+  ccWrite(0x26, 0x00);           // FSCAL1
+  ccWrite(0x27, 0x1F);           // FSCAL0
+  ccWrite(0x2C, 0x81);           // TEST2
+  ccWrite(0x2D, 0x35);           // TEST1
+  ccWrite(0x2E, 0x09);           // TEST0
+}
+
+// Raw CC1101 RSSI register -> dBm. Datasheet section 17.3 (offset = 74 dB).
+static int ccRssiDbm(uint8_t raw) {
+  return (raw >= 128) ? ((int)raw - 256) / 2 - 74
+                      : (int)raw / 2 - 74;
+}
+
+// Listen for ~15 s at 433.92 MHz OOK, print RSSI + count hits above threshold.
+// Press any serial key to stop early. Leaves chip in SPWD.
+static void cc1101Sniff() {
+  if (!cc1101Detected) {
+    Serial.println(F("[SNIFF] CC1101 not detected. Run 'c' first."));
+    return;
+  }
+  Serial.println(F("=== Sniff 433.92 MHz OOK for 15s ==="));
+  Serial.println(F("    Press the remote 1-2 ft from the module."));
+  Serial.println(F("    Any serial key quits early."));
+
+  cc1101ConfigOOK433();
+  ccStrobe(0x36);      // SIDLE (ensure clean state)
+  ccStrobe(0x33);      // SCAL  (manual calibration)
+  delay(5);
+  ccStrobe(0x34);      // SRX
+  delay(10);           // allow RSSI to settle
+
+  const int  THRESH_DBM = -75;
+  uint32_t   t_end      = millis() + 15000;
+  uint32_t   lastDraw   = 0;
+  int        peak       = -127;
+  int        hits       = 0;
+  bool       inHit      = false;
+
+  while (millis() < t_end) {
+    uint8_t raw = ccReadStatus(0x34);   // RSSI register
+    int dbm = ccRssiDbm(raw);
+
+    if (dbm > THRESH_DBM) {
+      if (!inHit) { hits++; inHit = true; Serial.printf("[RF] HIT  RSSI=%d dBm\n", dbm); }
+      if (dbm > peak) peak = dbm;
+    } else if (inHit && dbm < THRESH_DBM - 5) {
+      inHit = false;                    // hysteresis, end of burst
+    }
+
+    if (millis() - lastDraw > 250) {
+      Serial.printf("     now=%-4d dBm  peak=%-4d dBm  hits=%d\n", dbm, peak, hits);
+      lastDraw = millis();
+    }
+
+    if (Serial.available()) { Serial.read(); break; }
+    delay(5);
+  }
+
+  ccStrobe(0x36);      // SIDLE
+  ccStrobe(0x39);      // SPWD
+  Serial.printf("=== Sniff done. hits=%d peak=%d dBm ===\n", hits, peak);
+
+  char line2[22];
+  snprintf(line2, sizeof(line2), "hits=%d pk=%ddBm", hits, peak);
+  triggerReaction(hits > 0 ? MOOD_SUCCESS : MOOD_THINKING,
+                  hits > 0 ? "RF detected!" : "No RF seen", line2);
+}
 
 // ============================================================
 // SETUP + LOOP
@@ -1454,6 +1561,7 @@ void loop() {
     char c = Serial.read();
     if      (c == 'r') sdPrintAllCreds();
     else if (c == 'c') cc1101Probe();
+    else if (c == 'S') cc1101Sniff();   // capital S: avoid menu 's' = down
     else               input = c;
   }
   if (!input) input = readButtons();
